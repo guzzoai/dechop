@@ -491,7 +491,7 @@ def show_evenness(label, ev):
           + (f" op frame {ev['pieken']}" if ev["pieken"] else "") + f", dalen {ev['dalen']}")
     if ev.get("om_de_4"):
         print("    om de 4 frames een dubbele stap: dat is een hapering van het model zelf, geen overgeslagen "
-              "bronframes. dechop herstelt die niet.")
+              "bronframes. dechop herstelt die niet; daarvoor is defreeze.py.")
 
 
 def plan_summary(pos, slots):

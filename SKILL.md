@@ -1,6 +1,6 @@
 ---
 name: dechop
-description: Use when an AI video render feels choppy, juddery, stuttery (schokkerig, stotterig), when a Seedance render that follows a source video (video edit, reference-to-video) came back with fewer frames than its source (89 for 100, 113 for 125, 185 for 200) or at 24 fps for a 25 fps source, when the user says de-chop, dechop, smooth it or "maak vloeiend" about a render, or before conforming such a render to a 25 fps timeline.
+description: Use when an AI video render feels choppy, juddery, stuttery (schokkerig, stotterig), when a Seedance render that follows a source video (video edit, reference-to-video) came back with fewer frames than its source (89 for 100, 113 for 125, 185 for 200) or at 24 fps for a 25 fps source, when the user says de-chop, dechop, defreeze, smooth it or "maak vloeiend" about a render, when a render freezes or hitches every few frames (freezes, bevriest, stilstand), or before conforming such a render to a 25 fps timeline.
 ---
 
 # dechop
@@ -43,9 +43,29 @@ python "<this skill's folder>\dechop.py" ARGS
 | `HERSTELD` | Repaired. `klaar:` gives the path of the `.mov`, `kijkkopie:` that of the preview. |
 | `NIET HERSTELD` | No measurement was reliable; nothing was written. |
 | `LET OP: ... volgt deze bron dus niet` | The frame counts do not fit the 24·d − 7 pattern: the video was only a look or motion reference. No frames were skipped, so there is nothing to fill: say so and stop. |
-| `om de 4 frames een dubbele stap` | A different stutter, made by the model itself in renders that follow no source. dechop does not repair it. Report it as that. |
+| `om de 4 frames een dubbele stap` | A different stutter, made by the model itself. dechop does not repair it; `defreeze.py` does (see below). |
 
-Text- or image-to-video renders have no source video: nothing was skipped, not a dechop case.
+Text- or image-to-video renders have no source video: nothing was skipped, not a dechop case. They can still have freeze frames.
+
+## Freeze frames: defreeze.py
+
+Some models stutter on their own, with or without a source video: every 4 frames the motion goes step, step, double step, freeze. The frame before the freeze runs one frame ahead and is then repeated. Seen on HappyWan renders. dechop prints `om de 4 frames een dubbele stap` for it, and the render has as many frames as its source (`er ontbreken 0 frames`), or there is no source at all.
+
+`defreeze.py` replaces only the frame that ran ahead with the RIFE midpoint of its neighbours; the repeated frame stays. Frame count and fps stay the same. It needs only the render, and the same setup as dechop (`DECHOP_COMFY`).
+
+```
+python "<this skill's folder>\defreeze.py" RENDER.mp4            measure only
+python "<this skill's folder>\defreeze.py" RENDER.mp4 UIT.mov    repair
+```
+
+| Line | Meaning |
+|---|---|
+| `N stilstaande frames` | Frames that repeat the one before (the freezes). |
+| `stap vóór de stilstand tegenover gewone stap` | Should be near 2 (exactly one frame ahead). If it is not, this is a different pattern: do not repair, report it. |
+| `bij te rekenen` | Frames that will be interpolated; `direct na een las` are freezes right after a hard cut, fixed by splitting the step instead. `niet te herstellen` lists the ones left alone. |
+| `HERSTELD` / `nog stilstaande frames` | After repair: spreiding, bewegingspieken and the freezes that remain. |
+
+It writes `UIT.mov` (ProRes 422 HQ), `UIT_preview.mp4` and `UIT.defreeze.json` (which frames were interpolated). Report stilstaande frames, spreiding and bewegingspieken before → after. defreeze has been tested on a single render so far; fast hand or arm motion can smear in an interpolated frame, so look at a few of them before you call it clean.
 
 ## Report to the user
 

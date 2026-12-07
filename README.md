@@ -1,6 +1,6 @@
 # dechop
 
-Makes a choppy Seedance render smooth again, without retiming it.
+Makes a choppy Seedance render smooth again, without retiming it. Also removes the freeze stutter some video models make on their own (`defreeze.py`).
 
 *Nederlands: zie [README.nl.md](README.nl.md).*
 
@@ -20,6 +20,14 @@ Retiming the whole clip (RIFE or `minterpolate` to N frames, Optical Flow, Speed
 4. You get a clip with the same frame count and fps as the source, in sync frame for frame: a ProRes 422 HQ `.mov` for the edit, and an H.264 preview if you ask for one.
 
 If no measurement looks reliable, it writes nothing.
+
+## Freeze frames: defreeze
+
+A different stutter comes from some models themselves (we saw it on HappyWan renders): every 4 frames the motion goes step, step, double step, **freeze**. The frame before the freeze runs one frame ahead and is then repeated. Nothing is missing here, so dechop leaves it alone and reports `om de 4 frames een dubbele stap`.
+
+`defreeze.py` fixes that pattern. It replaces only the frame that ran ahead with the RIFE midpoint of its neighbours; the repeated frame stays where it is. Frame count and fps do not change, and every other frame is left untouched. It needs only the render.
+
+On the render we tested it on (205 frames, 50 freezes), `spreiding` went from 1.63 to 0.18 and the visible jumps from 85 to 2, with 155 frames left exactly as they were. That is one render so far, so check yours.
 
 ## Install
 
@@ -55,6 +63,15 @@ python dechop.py SOURCE RENDER -o OUT.mov --preview  repair to a path of your ch
 
 `python dechop.py --help` lists all options. `--nummer` and `--frames` belong to the author's own studio app; you can ignore them.
 
+For freeze frames:
+
+```
+python defreeze.py RENDER                            measure only
+python defreeze.py RENDER OUT.mov                    repair
+```
+
+In the measurement, `stap vóór de stilstand tegenover gewone stap` should be close to 2 (the frame ran exactly one frame ahead). If it is not, it is a different pattern; do not repair it with defreeze.
+
 ## Reading the output
 
 The tool prints in Dutch. What the lines mean:
@@ -68,13 +85,15 @@ The tool prints in Dutch. What the lines mean:
 | `HERSTELD` / `klaar` | Repaired; the path of the `.mov` follows. `kijkkopie` is the preview. |
 | `NIET HERSTELD` | No measurement was reliable. Nothing was written. `--forceer` writes it anyway. |
 | `LET OP: ... volgt deze bron dus niet` | The render does not follow the source frame for frame (it was only a style or motion reference). Nothing to fill. |
-| `om de 4 frames een dubbele stap` | A different stutter, made by the model itself. dechop reports it but does not repair it. |
+| `om de 4 frames een dubbele stap` | A different stutter, made by the model itself. dechop reports it; `defreeze.py` repairs it. |
+| `N stilstaande frames` (defreeze) | Frames that repeat the one before: the freezes. |
+| `bij te rekenen` / `nog stilstaande frames` (defreeze) | Frames to be interpolated / freezes left after the repair. |
 
-Next to the clip comes a `.dechop.json` with the measurement and the plan (which frames were interpolated: `a`, `b`, `t`).
+Next to the clip comes a `.dechop.json` (or `.defreeze.json`) with the measurement and the plan (which frames were interpolated: `a`, `b`, `t`).
 
 ## Limits
 
-- Only for renders that follow a source video. Text- and image-to-video renders skip nothing.
+- dechop is only for renders that follow a source video. Text- and image-to-video renders skip nothing. defreeze works on any render with the freeze pattern.
 - A shot where the subject itself moves in stops and starts is refused.
 - dechop never interpolates across a hard cut inside the clip.
 - With very fast, motion-blurred action an interpolated frame can look smeared. Check the frames listed in the `.dechop.json`.
@@ -84,6 +103,7 @@ Next to the clip comes a `.dechop.json` with the measurement and the plan (which
 ## Files
 
 - `dechop.py`: measuring, planning, re-measuring the result.
+- `defreeze.py`: finds and fixes the freeze stutter; uses dechop's measuring and RIFE.
 - `rife_worker.py`: interpolates the frames and writes the ProRes; runs in ComfyUI's Python.
 - `dechop.cmd`: drag-and-drop launcher.
 - `SKILL.md`: instructions for Claude Code.
