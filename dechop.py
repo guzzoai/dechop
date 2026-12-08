@@ -1,15 +1,18 @@
 """dechop: maak een schokkerige (choppy) Seedance-render weer vloeiend.
 
 Seedance perst een bronvideo in minder frames en slaat daarbij bronframes over
-(een job van d seconden met een video-input geeft 24*d - 7 frames terug). Dit
+(een render met een video-input krijgt het grootste aantal van de vorm 8k+1 dat
+niet boven de bron ligt: 89 voor 96 frames, 201 voor 205; HappyWan 4k+1). Dit
 script zoekt voor elk renderframe de plaats in de bron en bouwt een clip met
 evenveel frames en dezelfde fps als de bron: frames die goed staan blijven
 zoals ze zijn, de ontbrekende worden bijgerekend met RIFE.
 
 De plaats wordt op twee manieren gemeten: door de render met de bron te
-vergelijken en uit de beweging van de render zelf. Bij het herstellen worden
-beide geprobeerd en blijft de clip die het gelijkmatigst loopt. Lijkt geen van
-de metingen betrouwbaar, dan schrijft het script niets.
+vergelijken en uit de beweging van de render zelf. Een derde plan ("sprong")
+laat alle renderframes staan en rekent alleen een frame bij op elke zichtbare
+sprong; dat werkt ook bij clips met veel lassen. Bij het herstellen worden de
+bruikbare plannen geprobeerd en blijft de clip die het gelijkmatigst loopt.
+Lijkt geen van de plannen betrouwbaar, dan schrijft het script niets.
 
 Gebruik:
   python dechop.py BRON RENDER                     alleen meten
@@ -81,7 +84,7 @@ def frames_lookup(frames_dir, number):
 
     Frames bewaart per galerij-item het nummer, het bestand en de bijlagen van de job in
     state\\assets.json. De bron is de videobijlage; zijn er meerdere, dan die waarvan de
-    lengte past bij het aantal frames van de render (24*d - 7).
+    lengte past bij het aantal frames van de render (zie follow_lengths).
     """
     def local(url):
         rel = url.split("/api/media/", 1)[-1].replace("/", os.sep)
@@ -109,7 +112,7 @@ def frames_lookup(frames_dir, number):
     if len(videos) > 1:
         def misfit(v):
             p = probe(v)
-            return abs(24 * p["frames"] / p["fps_f"] - 7 - n_render)
+            return min(abs(k - n_render) for k in [p["frames"], *follow_lengths(p["frames"], p["fps_f"])])
         videos.sort(key=misfit)
         print(f"#{num} heeft {len(videos)} video-inputs; als bron gekozen: {os.path.basename(videos[0])} "
               f"(andere: {', '.join(os.path.basename(v) for v in videos[1:])}). Fout? Geef BRON en RENDER zelf op.")
@@ -268,6 +271,33 @@ def find_cuts(gray):
     return [int(i) for i in np.where(d > max(4 * np.median(d), 20.0))[0]]
 
 
+def follow_lengths(n, fps):
+    """Renderlengtes die passen bij een render die een bron van n frames frame voor frame volgt, met het
+    model dat zo'n lengte teruggeeft. Seedance geeft het grootste aantal 8k+1 terug dat niet boven de bron
+    ligt, HappyWan het grootste 4k+1. Gemeten op 24 fps-bronnen: Seedance 96 -> 89, 136 -> 129, 154 -> 153,
+    205 -> 201, 228 -> 225; HappyWan 96 -> 93, 136 -> 133, 205 -> 205, 228 -> 225.
+    Bij een bron die geen 24 fps heeft is niet gemeten of dat op het aantal bronframes slaat of op de duur
+    in 24 fps (100 frames op 25 fps: 97 of 89). Beide worden aanvaard."""
+    lengths = {}
+    for m in (n, round(24 * n / fps)):
+        for step, model in ((8, "Seedance"), (4, "HappyWan")):
+            lengths.setdefault(step * ((m - 1) // step) + 1, set()).add(model)
+    return lengths
+
+
+def find_freezes(gray, cuts=()):
+    """Frames die het vorige frame herhalen terwijl de frames eromheen wel bewegen: het freeze-ritme van
+    onder meer HappyWan. Zelfde criterium als defreeze.py."""
+    d = np.array([float(np.mean(cv2.absdiff(a, b))) for a, b in zip(gray[:-1], gray[1:])])
+    cuts = set(cuts)
+    out = []
+    for k in range(len(d)):
+        nb = [d[j] for j in (k - 2, k - 1, k + 1, k + 2) if 0 <= j < len(d) and j not in cuts]
+        if nb and d[k] < 0.3 * np.median(nb) and d[k] < 0.5:
+            out.append(k + 1)
+    return out
+
+
 def self_steps(fl, cuts=()):
     """Per stap: hoe groot is de beweging tegenover de buurstappen (1 = even groot, 2 = dubbel).
 
@@ -422,6 +452,7 @@ def measure(src, out_gray):
     by_src = measure_by_source(src, out_gray, f_out)
     by_motion = measure_by_motion(src, out_gray, f_out)
     return {"bron": by_src["pos"], "beweging": by_motion["pos"], "cuts": by_motion["cuts"],
+            "rel": by_motion["rel"], "weight": by_motion["weight"],
             "gelijkmatigheid": evenness(out_gray, f_out),
             "verschil": float(np.mean(np.abs(by_src["pos"] - by_motion["pos"])))}
 
@@ -483,7 +514,86 @@ def make_plan(pos, src, px_scale, cuts=()):
     return slots
 
 
-METHOD_NAME = {"bron": "vergeleken met de bron", "beweging": "uit de beweging van de render"}
+def shot_edges(n, cuts):
+    """[(eerste, laatste)] per shot; cuts = index i als frame i en i+1 een ander shot zijn."""
+    edges = [-1] + sorted(cuts) + [n - 1]
+    return [(a + 1, b) for a, b in zip(edges[:-1], edges[1:])]
+
+
+def jump_plan(meas, n_src, cuts=(), src_cuts=None):
+    """Plan "sprong": de ontbrekende frames precies op de sprongen in de render bijrekenen.
+
+    Ontbreken er maar een paar frames, dan slaat Seedance er telkens één over op een vaste plaats
+    (bv. 205 -> 201: na renderframe 25, 75, 124 en 175). Dat is in de render één dubbele stap.
+    De andere plannen rekenen elk frame om naar een plaats in de bron en struikelen over clips met
+    veel lassen, waar Seedance een las ook een frame kan verschuiven. Dit plan laat alle renderframes
+    staan en zet op de duidelijkste sprongen één RIFE-frame halverwege. Per stap tellen drie
+    aanwijzingen: de sprong in de bron volgens beide metingen en de eigen stapgrootte van de render.
+    Nooit over een las, nooit twee sprongen vlak naast elkaar. Hebben render en bron evenveel lassen,
+    dan krijgt elk shot hoogstens zoveel frames als het in de render korter is dan in de bron; zo komen
+    de lassen weer op hun plaats. (Seedance verschuift een las soms een frame; zo'n shot is dan een
+    frame langer dan in de bron en dat blijft zo.)
+    Geeft (slots, posities in de uitvoer, sprongen, reden); reden is None als het plan bruikbaar is.
+    """
+    pb, pm, rel, w = meas["bron"], meas["beweging"], meas["rel"], meas["weight"]
+    n = len(pb)
+    missing = n_src - n
+    cut_set = set(cuts)
+    score = np.full(max(n - 1, 0), -np.inf)
+    for i in range(n - 1):
+        if i in cut_set:
+            continue
+        signs = [pb[i + 1] - pb[i] - 1, pm[i + 1] - pm[i] - 1]
+        if w[i] > 0.5:
+            signs.append(np.log2(max(rel[i], 1e-3)))
+        score[i] = float(np.median(signs))
+    if missing <= 0:
+        return None, None, [], "er ontbreken geen frames"
+    if missing > n // 8:
+        return None, None, [], f"{missing} ontbrekende frames is te veel voor losse sprongen"
+    shot_of = np.zeros(max(n - 1, 0), dtype=int)
+    caps = None
+    if src_cuts is not None and len(src_cuts) == len(cuts):
+        r_shots, s_shots = shot_edges(n, cuts), shot_edges(n_src, src_cuts)
+        caps = [max((s1 - s0) - (r1 - r0), 0) for (r0, r1), (s0, s1) in zip(r_shots, s_shots)]
+        for k, (r0, r1) in enumerate(r_shots):
+            shot_of[r0:r1 + 1] = k
+    def select(caps):
+        used = [0] * (len(caps) if caps else 1)
+        picks = []
+        while len(picks) < missing and len(score):
+            adj = score.copy()
+            if caps is not None:
+                full = np.array([used[k] >= caps[k] for k in range(len(caps))])
+                adj[full[shot_of]] = -np.inf
+            for p in picks:
+                adj[max(p - 2, 0):p + 3] = -np.inf
+            i = int(np.argmax(adj))
+            if not np.isfinite(adj[i]):
+                break
+            picks.append(i)
+            if caps is not None:
+                used[shot_of[i]] += 1
+        return sorted(picks)
+
+    picks = select(caps)
+    if len(picks) < missing and caps is not None:      # lassen niet goed gevonden: zonder plafond per shot
+        picks = select(None)
+    clear = [p for p in picks if score[p] >= 0.5]
+    if len(picks) < missing or len(clear) < max(1, (missing + 1) // 2):
+        return None, None, picks, (f"de sprongen zijn in de render niet duidelijk te zien "
+                                   f"({len(clear)} duidelijke voor {missing} ontbrekende frames)")
+    slots = []
+    for i in range(n):
+        slots.append({"copy": i})
+        if i in picks:
+            slots.append({"a": i, "b": i + 1, "t": 0.5, "gap": 2.0})
+    pos = np.array([i + sum(1 for p in picks if p < i) for i in range(n)], dtype=float)
+    return slots, pos, picks, None
+
+
+METHOD_NAME = {"bron": "vergeleken met de bron", "beweging": "uit de beweging van de render",
+               "sprong": "op de sprongen in de render"}
 
 
 def show_evenness(label, ev):
@@ -533,8 +643,8 @@ def main():
     ap.add_argument("--preview", action="store_true", help="schrijf ook een H.264-kijkkopie (.mp4) naast de .mov")
     ap.add_argument("--tabel", action="store_true", help="toon de plaats van elk renderframe")
     ap.add_argument("--forceer", action="store_true", help="schrijf de clip ook als de meting onbetrouwbaar lijkt")
-    ap.add_argument("--methode", choices=["auto", "bron", "beweging"], default="auto",
-                    help="hoe de plaats per frame bepaald wordt (standaard: beide proberen, de vloeiendste houden)")
+    ap.add_argument("--methode", choices=["auto", "bron", "beweging", "sprong"], default="auto",
+                    help="hoe het plan gemaakt wordt (standaard: alle drie proberen, de vloeiendste houden)")
     args = ap.parse_args()
 
     if args.nummer:
@@ -564,13 +674,15 @@ def main():
     print(f"render: {os.path.basename(os.path.dirname(render)) if args.nummer else os.path.basename(render)}: "
           f"{info_r['frames']} frames, {info_r['fps_f']:.3f} fps, {info_r['w']}x{info_r['h']}")
 
-    # Volgt de render deze bron wel? Seedance geeft 24*d - 7 frames terug voor een bron van d seconden.
-    # Een video die alleen als stijl- of bewegingsreferentie diende heeft een ander aantal.
-    expected = round(24 * info_s["frames"] / info_s["fps_f"]) - 7
-    follows = info_r["frames"] == info_s["frames"] or abs(info_r["frames"] - expected) <= 2
+    # Volgt de render deze bron wel? Zie follow_lengths; de oude regel (24*d - 7, met 2 frames speling)
+    # blijft ook geldig. Een video die alleen als stijl- of bewegingsreferentie diende heeft een ander aantal.
+    n_s, n_r = info_s["frames"], info_r["frames"]
+    lengths = follow_lengths(n_s, info_s["fps_f"])
+    follows = n_r == n_s or n_r in lengths or abs(n_r - (round(24 * n_s / info_s["fps_f"]) - 7)) <= 2
     if not follows:
-        print(f"\nLET OP: bij een bron van {info_s['frames']} frames hoort een render van {expected} frames, deze heeft er "
-              f"{info_r['frames']}. De render volgt deze bron dus niet frame voor frame (bv. een video die alleen als "
+        expected = " of ".join(f"{k} ({' of '.join(sorted(lengths[k]))})" for k in sorted(lengths, reverse=True) if k < n_s)
+        print(f"\nLET OP: bij een bron van {n_s} frames hoort een render van {expected} frames, deze heeft er "
+              f"{n_r}. De render volgt deze bron dus niet frame voor frame (bv. een video die alleen als "
               "referentie diende).")
         if not args.forceer:
             print("\nRENDER")
@@ -585,9 +697,17 @@ def main():
     out_gray = load_gray(render)
     meas = measure(src, out_gray)
     missing = max(src.n - len(out_gray), 0)
-    methods = ["bron", "beweging"] if args.methode == "auto" else [args.methode]
-    plans = {m: make_plan(meas[m], src, px_scale, meas["cuts"]) for m in methods}
-    problems = {m: plan_problem(meas[m], plans[m], missing) for m in methods}
+    methods = ["bron", "beweging", "sprong"] if args.methode == "auto" else [args.methode]
+    freezes = find_freezes(out_gray, find_cuts(out_gray))
+    plans, problems, jumps = {}, {}, []
+    for m in methods:
+        if m == "sprong" and len(freezes) >= 5:
+            plans[m], meas[m], problems[m] = None, None, "eerst de freezes weg met defreeze.py"
+        elif m == "sprong":
+            plans[m], meas[m], jumps, problems[m] = jump_plan(meas, src.n, meas["cuts"], src.cuts)
+        else:
+            plans[m] = make_plan(meas[m], src, px_scale, meas["cuts"])
+            problems[m] = plan_problem(meas[m], plans[m], missing)
     ev_src = evenness(src.gray, src.flow)
 
     print("\nRENDER")
@@ -596,13 +716,30 @@ def main():
     print(f"  beweging meetbaar op {meas['gelijkmatigheid']['meetbaar']:.0%} van de frames; er ontbreken {missing} frames")
     if meas["cuts"]:
         print(f"  harde las na frame {meas['cuts']}: daar wordt niet overheen gerekend")
+    if len(freezes) >= 5:
+        print(f"  LET OP: {len(freezes)} stilstaande frames (freezes, zoals bij HappyWan). Haal die eerst weg met "
+              f"defreeze.py en dechop daarna de uitvoer van defreeze tegen deze bron:\n"
+              f"    render: {os.path.abspath(render)}\n    bron:   {os.path.abspath(bron)}")
     for m in methods:
-        print(f"  plan {METHOD_NAME[m]}: " + (f"onbruikbaar ({problems[m]})" if problems[m] else plan_summary(meas[m], plans[m])))
+        if problems[m]:
+            text = f"onbruikbaar ({problems[m]})"
+        elif m == "sprong":
+            text = (f"{len(out_gray)} frames overnemen, {len(jumps)} bijrekenen, telkens halverwege een sprong "
+                    f"na renderframe {jumps}")
+        else:
+            text = plan_summary(meas[m], plans[m])
+        print(f"  plan {METHOD_NAME[m]}: {text}")
+    ev_r = meas["gelijkmatigheid"]
+    already_even = all(problems[m] for m in methods) and ev_r["spreiding"] <= 1.1 * ev_src["spreiding"] \
+        and len(ev_r["pieken"]) <= len(ev_src["pieken"]) + 1
+    if already_even:
+        print("  De render loopt al even gelijkmatig als de bron: er valt niets zinvols bij te rekenen.")
 
     if args.tabel:
-        print("\n  render | " + " | ".join(f"{m:>8s}" for m in methods))
+        shown = [m for m in methods if meas.get(m) is not None]
+        print("\n  render | " + " | ".join(f"{m:>8s}" for m in shown))
         for i in range(len(out_gray)):
-            print(f"  {i:6d} | " + " | ".join(f"{meas[m][i]:8.2f}" for m in methods))
+            print(f"  {i:6d} | " + " | ".join(f"{meas[m][i]:8.2f}" for m in shown))
 
     if not out_target:
         return
@@ -612,12 +749,15 @@ def main():
     usable = [m for m in methods if problems[m] is None]
     if not usable:
         if not args.forceer:
-            print("\nNIET HERSTELD: geen van de metingen is hier betrouwbaar. Er is niets geschreven. "
-                  "Met --forceer schrijf je de clip toch.")
+            if already_even:
+                print("\nNIET HERSTELD: de render loopt al even gelijkmatig als de bron. Er is niets geschreven.")
+            else:
+                print("\nNIET HERSTELD: geen van de metingen is hier betrouwbaar. Er is niets geschreven. "
+                      "Met --forceer schrijf je de clip toch.")
             sys.exit(2)
         usable = [methods[-1]]
 
-    # Beide bruikbare plannen worden uitgevoerd; de clip die het gelijkmatigst loopt blijft.
+    # Alle bruikbare plannen worden uitgevoerd; de clip die het gelijkmatigst loopt blijft.
     out_mov = os.path.abspath(out_target)
     os.makedirs(os.path.dirname(out_mov), exist_ok=True)
     stem = os.path.splitext(out_mov)[0]
@@ -638,12 +778,24 @@ def main():
         show_evenness(f"{METHOD_NAME[m]}" + (" (gekozen)" if m == best and len(usable) > 1 else ""), results[m][1])
     if best == "beweging" and meas["gelijkmatigheid"]["meetbaar"] < 0.3:
         print("  Let op: er is weinig beweging te meten; de sprongen staan dan op het vaste tempo, niet op gemeten pieken.")
+    # Ongelijker dan de render én dan de bron: dan heeft het herstel iets kapotgemaakt. (Stijgt de spreiding
+    # alleen tot die van de bron, dan volgt het herstel gewoon de eigen versnellingen in de actie.)
+    sp_render, sp_best = meas["gelijkmatigheid"]["spreiding"], results[best][1]["spreiding"]
+    if sp_best > max(sp_render, ev_src["spreiding"]) + 0.01:
+        print(f"  LET OP: het herstel loopt ongelijker dan de render en de bron (spreiding {sp_render:.3f} -> "
+              f"{sp_best:.3f}, bron {ev_src['spreiding']:.3f}). Hou liever de render.")
+    cuts_out = find_cuts(load_gray(out_mov))
+    if cuts_out != src.cuts:
+        print(f"  lassen in het resultaat na frame {cuts_out}, in de bron na {src.cuts}: waar ze verschillen, "
+              "staat het resultaat daar een frame naast de bron (zo kwam het uit de render)")
 
     report = {"bron": os.path.abspath(bron), "render": os.path.abspath(render), "uit": out_mov,
               "render_info": info_r, "bron_info": info_s, "methode": best,
               "gelijkmatigheid": {"bronclip": ev_src, "render": meas["gelijkmatigheid"],
                                   "hersteld": {m: results[m][1] for m in usable}},
-              "posities_render": [round(float(p), 3) for p in meas[best]], "plan": plans[best]}
+              "posities_render": [round(float(p), 3) for p in meas[best]], "plan": plans[best],
+              "lassen": {"bron": src.cuts, "render": meas["cuts"], "hersteld": cuts_out},
+              "sprongen": jumps if best == "sprong" else []}
     with open(stem + ".dechop.json", "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1)
 

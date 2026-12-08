@@ -6,9 +6,9 @@ Makes a choppy Seedance render smooth again, without retiming it. Also removes t
 
 ## The problem
 
-When a Seedance job has a video input (video edit, reference-to-video), the render comes back with fewer frames than the source: **24 × d − 7** frames for a d-second job, where a 25 fps source has 25 × d. A 100-frame source comes back as 89 frames, 125 as 113, 200 as 185.
+When a Seedance job has a video input (video edit, reference-to-video), the render comes back with fewer frames than the source: the largest count of the form **8k+1** that is not above the source. A 96-frame source comes back as 89 frames, 136 as 129, 205 as 201, 228 as 225 (measured on 24 fps sources). HappyWan does the same with 4k+1 (96 → 93, 136 → 133).
 
-Seedance does not slow the motion down evenly to get there. It shows the source frames one for one and **skips one at fixed places**. Every skip is a small jump, and the render feels choppy.
+Seedance does not slow the motion down evenly to get there. It shows the source frames one for one and **skips some at fixed places**. Every skip is a small jump, and the render feels choppy.
 
 Retiming the whole clip (RIFE or `minterpolate` to N frames, Optical Flow, Speed Warp, an fps conversion) does not fix that: an even retime keeps the uneven steps and re-synthesises every frame.
 
@@ -16,14 +16,17 @@ Retiming the whole clip (RIFE or `minterpolate` to N frames, Optical Flow, Speed
 
 1. For every render frame it finds where it sits in the source, in two ways: by comparing the render with the source, and from the motion inside the render itself.
 2. Frames that sit right are kept untouched. Only the skipped ones are filled in with **RIFE**.
-3. It tries both measurements and keeps the result that runs most evenly.
-4. You get a clip with the same frame count and fps as the source, in sync frame for frame: a ProRes 422 HQ `.mov` for the edit, and an H.264 preview if you ask for one.
+3. A third plan keeps every render frame and fills one frame halfway each visible jump, never more per shot than that shot is short. It copes with clips full of hard cuts, where the other two tend to fail.
+4. It runs every usable plan and keeps the result that runs most evenly.
+5. You get a clip with the same frame count and fps as the source, in sync frame for frame: a ProRes 422 HQ `.mov` for the edit, and an H.264 preview if you ask for one. Where Seedance itself moved a hard cut by a frame, the result stays one frame off there, and dechop tells you.
 
-If no measurement looks reliable, it writes nothing.
+If no plan looks reliable, or the render already runs as evenly as the source, it writes nothing. If a repair comes out less even than both the render and the source, it warns you to keep the render.
+
+On our own test clips: a render with 7 skipped frames and 3 hard cuts went from `spreiding` 0.275 to 0.217 with no visible jumps left, and a 205 → 201 render with 6 hard cuts went from 4 visible jumps to 0.
 
 ## Freeze frames: defreeze
 
-A different stutter comes from some models themselves (we saw it on HappyWan renders): every 4 frames the motion goes step, step, double step, **freeze**. The frame before the freeze runs one frame ahead and is then repeated. Nothing is missing here, so dechop leaves it alone and reports `om de 4 frames een dubbele stap`.
+A different stutter comes from some models themselves (we saw it on HappyWan renders): every 4 frames the motion goes step, step, double step, **freeze**. The frame before the freeze runs one frame ahead and is then repeated. No frame is missing for this, so dechop leaves it alone and reports `om de 4 frames een dubbele stap` or `LET OP: N stilstaande frames`. If the render is also a few frames short of its source, run defreeze first and then dechop the defreeze output against the source; dechop prints both paths for that.
 
 `defreeze.py` fixes that pattern. It replaces only the frame that ran ahead with the RIFE midpoint of its neighbours; the repeated frame stays where it is. Frame count and fps do not change, and every other frame is left untouched. It needs only the render.
 
@@ -81,9 +84,13 @@ The tool prints in Dutch. What the lines mean:
 | `spreiding` | How uneven the motion is. Real footage sits around 0.03–0.2, a render with skipped frames around 0.2–0.3. |
 | `bewegingspieken` | Frames with a measurable jump. After repair this should be 0, or close to it. |
 | `er ontbreken N frames` | N frames were skipped (source frames minus render frames). |
-| `plan ...` | How many frames are kept (`overnemen`) and how many filled in (`bijrekenen`), per method. `(gekozen)` marks the one kept. |
+| `plan ...` | How many frames are kept (`overnemen`) and how many filled in (`bijrekenen`), per plan: compared with the source, from the render's motion, or on the jumps (`op de sprongen`). `(gekozen)` marks the one kept. |
 | `HERSTELD` / `klaar` | Repaired; the path of the `.mov` follows. `kijkkopie` is the preview. |
-| `NIET HERSTELD` | No measurement was reliable. Nothing was written. `--forceer` writes it anyway. |
+| `NIET HERSTELD` | No plan was reliable. Nothing was written. `--forceer` writes it anyway. |
+| `De render loopt al even gelijkmatig als de bron` | A few frames are missing but there are no visible jumps. Nothing to repair. |
+| `LET OP: het herstel loopt ongelijker dan de render en de bron` | The repair made it less even. Keep the render. |
+| `lassen in het resultaat na frame ...` | Hard cuts that stay one frame off the source, because Seedance moved them. |
+| `LET OP: N stilstaande frames` | The render also has freeze frames: run defreeze first (dechop prints the paths). |
 | `LET OP: ... volgt deze bron dus niet` | The render does not follow the source frame for frame (it was only a style or motion reference). Nothing to fill. |
 | `om de 4 frames een dubbele stap` | A different stutter, made by the model itself. dechop reports it; `defreeze.py` repairs it. |
 | `N stilstaande frames` (defreeze) | Frames that repeat the one before: the freezes. |
@@ -97,8 +104,8 @@ Next to the clip comes a `.dechop.json` (or `.defreeze.json`) with the measureme
 - A shot where the subject itself moves in stops and starts is refused.
 - dechop never interpolates across a hard cut inside the clip.
 - With very fast, motion-blurred action an interpolated frame can look smeared. Check the frames listed in the `.dechop.json`.
-- Compare `spreiding` before and after. On clips with several hard cuts the repair can come out less even than the render; then keep the original.
-- The 24 × d − 7 pattern is what we measured on our own Seedance renders. If a model update changes it, dechop says so (`LET OP`) and does not write anything.
+- Compare `spreiding` before and after. A repair can still come out less even than the render; dechop then warns you, and you should keep the original.
+- The 8k+1 pattern is what we measured on our own Seedance renders, all with 24 fps sources. For a 25 fps source dechop accepts both possible counts (100 frames: 89 or 97) until that is measured. If a model update changes the pattern, dechop says so (`LET OP`) and does not write anything.
 
 ## Files
 
